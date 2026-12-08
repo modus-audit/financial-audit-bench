@@ -160,13 +160,21 @@ async def _streamed_completion(request: dict[str, Any], messages: list[dict[str,
     return response
 
 
+# Streamed fragments of one reasoning block share a type and index; join their text field.
+_STREAMED_REASONING_FIELDS = {"reasoning.text": "text", "reasoning.summary": "summary"}
+
+
 def _merge_reasoning_detail(details: list[dict[str, Any]], item: dict[str, Any]) -> None:
     previous = details[-1] if details else None
-    if (previous and item.get("type") == previous.get("type") == "reasoning.text"
-            and item.get("index") == previous.get("index")):
-        previous["text"] = (previous.get("text") or "") + (item.get("text") or "")
-        if item.get("signature"):
-            previous["signature"] = item["signature"]
+    field = _STREAMED_REASONING_FIELDS.get(item.get("type"))
+    if (field and previous and previous.get("type") == item.get("type")
+            and previous.get("index") == item.get("index")):
+        previous[field] = (previous.get(field) or "") + (item.get(field) or "")
+        for key, value in item.items():
+            if key not in (field, "type", "index") and value:
+                previous.setdefault(key, value)
+                if key == "signature":
+                    previous[key] = value
         return
     details.append(item)
 

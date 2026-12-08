@@ -91,8 +91,8 @@ def test_streamed_reasoning_text_is_merged_and_signed_blocks_kept():
 
 
 def test_streamed_signature_only_chunks_are_kept_for_replay(monkeypatch):
-    # OpenRouter streams a reasoning signature (Claude) or encrypted item (Gemini) in chunks
-    # with no text. If they are lost, the model can't reuse its reasoning on the next turn.
+    # OpenRouter streams a reasoning signature (Claude), an encrypted item (Gemini) and summary
+    # fragments (OpenAI) in chunks with no text. Lost or unjoined, the next turn can't reuse them.
     def chunk(delta, finish=None):
         return {"id": "gen-1", "object": "chat.completion.chunk", "created": 1, "model": "anthropic/test",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -104,6 +104,10 @@ def test_streamed_signature_only_chunks_are_kept_for_replay(monkeypatch):
                                                      "signature": "sig", "format": "anthropic-claude-v1"}]}),
         chunk({"content": "", "reasoning_details": [{"type": "reasoning.encrypted", "index": 1,
                                                      "data": "opaque", "format": "google-gemini-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.summary", "index": 2,
+                                                     "summary": "Totals ", "format": "openai-responses-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.summary", "index": 2,
+                                                     "summary": "tie out.", "format": "openai-responses-v1"}]}),
         chunk({"content": "Done."}, finish="stop"),
     ]
     body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
@@ -120,6 +124,7 @@ def test_streamed_signature_only_chunks_are_kept_for_replay(monkeypatch):
         {"type": "reasoning.text", "index": 0, "text": "Check.", "format": "anthropic-claude-v1",
          "signature": "sig"},
         {"type": "reasoning.encrypted", "index": 1, "data": "opaque", "format": "google-gemini-v1"},
+        {"type": "reasoning.summary", "index": 2, "summary": "Totals tie out.", "format": "openai-responses-v1"},
     ]
 
 
