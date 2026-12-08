@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import os
 import time
@@ -8,12 +9,33 @@ from typing import Any
 
 import litellm
 from litellm import acompletion, completion, completion_cost, stream_chunk_builder
+from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
 from openai import AsyncOpenAI, OpenAI
 
 MODEL_REQUEST_TIMEOUT_SECONDS = 600
 MODEL_REQUEST_MAX_RETRIES = 2
 UPSTREAM_ERROR_RETRIES = 2
 TRANSIENT_BACKOFF_SECONDS = (10, 30, 60)
+
+# LiteLLM's stream wrapper drops OpenRouter chunks that carry only a reasoning
+# signature or an encrypted reasoning item (no text). Without them Claude's thinking
+# and Gemini's thought signatures cannot be replayed, so the model re-reasons from
+# scratch every turn. Capture reasoning_details from the raw chunks instead.
+_RAW_REASONING: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "_RAW_REASONING", default=None)
+_litellm_openrouter_chunk_parser = OpenRouterChatCompletionStreamingHandler.chunk_parser
+
+
+def _capturing_chunk_parser(self, chunk: dict):
+    sink = _RAW_REASONING.get()
+    if sink is not None:
+        for choice in chunk.get("choices") or []:
+            for item in (choice.get("delta") or {}).get("reasoning_details") or []:
+                sink.append(dict(item))
+    return _litellm_openrouter_chunk_parser(self, chunk)
+
+
+OpenRouterChatCompletionStreamingHandler.chunk_parser = _capturing_chunk_parser
 
 
 @dataclass(frozen=True)
@@ -121,16 +143,16 @@ async def _with_transient_backoff(model: str, request: dict[str, Any], messages:
 async def _streamed_completion(request: dict[str, Any], messages: list[dict[str, Any]]):
     """Stream, then rebuild one response. Long silent reasoning makes OpenRouter's
     non-streaming upstream connection time out; the request itself is unchanged."""
-    chunks, details = [], []
-    stream = await acompletion(**request, stream=True, stream_options={"include_usage": True})
-    async for chunk in stream:
-        chunks.append(chunk)
-        for choice in chunk.choices or []:
-            delta = choice.delta
-            for item in (getattr(delta, "reasoning_details", None)
-                         or (getattr(delta, "provider_specific_fields", None) or {}).get("reasoning_details")
-                         or []):
-                _merge_reasoning_detail(details, dict(item))
+    chunks, details, raw_items = [], [], []
+    token = _RAW_REASONING.set(raw_items)
+    try:
+        stream = await acompletion(**request, stream=True, stream_options={"include_usage": True})
+        async for chunk in stream:
+            chunks.append(chunk)
+    finally:
+        _RAW_REASONING.reset(token)
+    for item in raw_items:
+        _merge_reasoning_detail(details, item)
     response = stream_chunk_builder(chunks, messages=messages)
     if details:
         # stream_chunk_builder drops reasoning details; Gemini needs the signed blocks replayed.
