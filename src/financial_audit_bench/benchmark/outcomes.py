@@ -1,9 +1,9 @@
 """Shared contract: one graded task result, read back from a finished job.
 
 ``run_setup`` (cli.py) writes ``jobs/<job>/fab_setup.json`` next to Harbor's
-``result.json``, so every job says which setup produced it. Workstream 3 builds
-its comparison and before/after reports on ``load_job_outcomes``; it may add
-fields (e.g. audit area) but should keep the existing ones stable.
+``result.json``, so every job says which setup produced it. ``fab report`` and
+``fab compare`` build on ``load_job_outcomes``; new fields need defaults, and the
+existing ones should stay stable.
 """
 
 from __future__ import annotations

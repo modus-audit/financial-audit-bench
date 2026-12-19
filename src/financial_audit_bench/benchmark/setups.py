@@ -1,8 +1,8 @@
 """Shared contract: a *setup* is one harness + model combination to benchmark.
 
-Workstream 1 (harness integration) adds harnesses in ``harnesses.py``;
-Workstream 2 (parallel runs) loads many setups from a file and runs each one;
-Workstream 3 (comparison) reads results back, keyed by ``Setup.name``.
+Harnesses are registered in ``harnesses.py``; ``fab run-setups`` loads many setups
+from a file and runs each one; ``report.py`` and ``compare.py`` read results back,
+keyed by ``Setup.name``.
 
 Setup files are TOML, one ``[[setup]]`` table per setup::
 
