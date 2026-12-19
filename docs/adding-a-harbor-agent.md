@@ -21,7 +21,7 @@ def my_agent(setup: Setup) -> AgentConfig:
     }
 ```
 
-- Keep the signature `Setup -> dict`; Workstreams 2 and 3 depend on it.
+- Keep the signature `Setup -> dict`; `fab run-setups`, `fab report` and `fab compare` depend on it.
 - Map the shared `Setup` fields (`max_model_calls`, `reasoning_effort`, `temperature`)
   onto the agent's own option names. Look them up in the agent's `__init__` in
   `.venv/lib/python3.13/site-packages/harbor/agents/`.

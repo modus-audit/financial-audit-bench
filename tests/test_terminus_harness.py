@@ -1,4 +1,4 @@
-"""Workstream 1: the terminus-2 harness runs the same tasks with the same audit notes."""
+"""The terminus-2 harness runs the same tasks with the same audit notes."""
 
 import asyncio
 
