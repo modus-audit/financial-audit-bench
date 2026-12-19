@@ -6,7 +6,10 @@ Provider HTTP is replaced with LiteLLM response objects; Docker is not used.
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
+
+import httpx
 
 import litellm
 import pytest
@@ -84,6 +87,44 @@ def test_streamed_reasoning_text_is_merged_and_signed_blocks_kept():
     assert details == [
         {"type": "reasoning.text", "index": 0, "text": "Check the ledger.", "signature": "sig"},
         {"type": "reasoning.encrypted", "index": 1, "data": "opaque"},
+    ]
+
+
+def test_streamed_signature_only_chunks_are_kept_for_replay(monkeypatch):
+    # OpenRouter streams a reasoning signature (Claude), an encrypted item (Gemini) and summary
+    # fragments (OpenAI) in chunks with no text. Lost or unjoined, the next turn can't reuse them.
+    def chunk(delta, finish=None):
+        return {"id": "gen-1", "object": "chat.completion.chunk", "created": 1, "model": "anthropic/test",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    chunks = [
+        chunk({"role": "assistant", "content": "", "reasoning": "Check.",
+               "reasoning_details": [{"type": "reasoning.text", "index": 0, "text": "Check.",
+                                      "format": "anthropic-claude-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.text", "index": 0,
+                                                     "signature": "sig", "format": "anthropic-claude-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.encrypted", "index": 1,
+                                                     "data": "opaque", "format": "google-gemini-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.summary", "index": 2,
+                                                     "summary": "Totals ", "format": "openai-responses-v1"}]}),
+        chunk({"content": "", "reasoning_details": [{"type": "reasoning.summary", "index": 2,
+                                                     "summary": "tie out.", "format": "openai-responses-v1"}]}),
+        chunk({"content": "Done."}, finish="stop"),
+    ]
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+    async def send(self, request, **kwargs):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=body.encode(), request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    messages = [{"role": "user", "content": "Audit this."}]
+    request = llms._request(model="openrouter/anthropic/test", messages=messages, api_key="test")
+    response = asyncio.run(llms._streamed_completion(request, messages))
+    assert response.choices[0].message.reasoning_details == [
+        {"type": "reasoning.text", "index": 0, "text": "Check.", "format": "anthropic-claude-v1",
+         "signature": "sig"},
+        {"type": "reasoning.encrypted", "index": 1, "data": "opaque", "format": "google-gemini-v1"},
+        {"type": "reasoning.summary", "index": 2, "summary": "Totals tie out.", "format": "openai-responses-v1"},
     ]
 
 
