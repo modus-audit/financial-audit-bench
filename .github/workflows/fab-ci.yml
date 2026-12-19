@@ -1,0 +1,147 @@
+name: FAB CI
+
+# Tests on every push and pull request to main or serialize, plus a real end-to-end smoke
+# run: Docker task images (with tmux), Harbor, local grading, run-setups, report.
+on:
+  push:
+    branches: [main, serialize]
+  pull_request:
+    branches: [main, serialize]
+  workflow_dispatch:
+
+concurrency:
+  group: fab-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check src tests
+
+  tests:
+    # Every supported OS and Python version, each with LibreOffice so the grading tests run
+    # instead of skipping.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install LibreOffice for grading (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-calc
+      - name: Install LibreOffice for grading (macOS)
+        # A pinned build from LibreOffice's permanent archive, checked against its published
+        # hash. (The Homebrew cask failed CI on a checksum mismatch.)
+        if: runner.os == 'macOS'
+        env:
+          LO_URL: https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/mac/aarch64/LibreOffice_26.8.3.1_MacOS_aarch64.dmg
+          LO_SHA256: 66524a2350123ab7dfd48c76be86f3e8e371fb2e2acb606cd0e734e9aa455454
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/lo.dmg" "$LO_URL"
+          echo "$LO_SHA256  $RUNNER_TEMP/lo.dmg" | shasum -a 256 -c -
+          hdiutil attach -nobrowse -quiet -mountpoint "$RUNNER_TEMP/lo" "$RUNNER_TEMP/lo.dmg"
+          cp -R "$RUNNER_TEMP/lo/LibreOffice.app" /Applications/
+          hdiutil detach -quiet "$RUNNER_TEMP/lo"
+          echo "/Applications/LibreOffice.app/Contents/MacOS" >> "$GITHUB_PATH"
+      - name: Install LibreOffice for grading, and use UTF-8 mode (Windows)
+        # The dataset's task files are UTF-8; Windows' default encoding (cp1252) can't read them.
+        if: runner.os == 'Windows'
+        run: |
+          choco install libreoffice-fresh -y --no-progress
+          # Added to PATH only for the tests, and last: the folder also holds LibreOffice's
+          # bundled Python, which uv would otherwise pick up.
+          echo "LO_PROGRAM_DIR=$(cygpath -u 'C:\Program Files\LibreOffice\program')" >> "$GITHUB_ENV"
+          echo "PYTHONUTF8=1" >> "$GITHUB_ENV"
+      - run: uv sync --locked
+      - name: Run the tests
+        run: |
+          export PATH="$PATH${LO_PROGRAM_DIR:+:$LO_PROGRAM_DIR}"
+          command -v soffice  # the grading tests skip without it
+          uv run --locked pytest -q
+
+  smoke:
+    # One real task end to end. Without an API key it runs Harbor's no-op agent, which
+    # still builds the task image, runs the sandbox and grades the (empty) workpaper, and the
+    # integration test, which runs both harnesses against a scripted model and grades them.
+    # With the OPENROUTER_API_KEY secret it also runs FAB's agent and Terminus-2 on the
+    # same task with one model, in parallel, and reports both. The judge goes through
+    # OpenRouter too, so no OpenAI key is needed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      FAB_OPENROUTER_STREAM: "1"
+      # Grading's semantic checks use FAB's judge (gpt-5.6-luna), which calls OpenAI directly
+      # by default. Route the same judge model through OpenRouter, so one key covers it.
+      FAB_JUDGE_MODEL: openrouter/openai/gpt-5.6-luna
+      SMOKE_MODEL: ${{ vars.FAB_SMOKE_MODEL || 'openrouter/deepseek/deepseek-v4.1-flash' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install LibreOffice for grading
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-calc
+      - run: uv sync --locked
+      - run: docker version
+
+      - name: No-op agent, one task, graded
+        run: uv run fab run --agent nop --limit 1 --grade
+
+      - name: Both harnesses end to end with a scripted model (no API key)
+        # tests/test_integration_end_to_end.py: FAB's agent and Terminus-2 solve the cash task
+        # against a local fake model through run-setups, grade 1.0, then report and compare.
+        run: uv run pytest -m integration -q
+
+      - name: FAB agent and Terminus-2 in parallel, one task, graded
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          cat > smoke-setups.toml <<EOF
+          [[setup]]
+          name = "fab"
+          harness = "fab"
+          model = "$SMOKE_MODEL"
+          max_model_calls = 60
+
+          [[setup]]
+          name = "terminus-2"
+          harness = "terminus-2"
+          model = "$SMOKE_MODEL"
+          max_model_calls = 60
+          EOF
+          uv run fab run-setups smoke-setups.toml --limit 1 --grade --num-workers 1
+
+      - name: Report on the harness comparison
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          run=$(ls -td experiments/*/ | head -1)
+          uv run fab report "$run"
+          cat "$run/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-runs
+          path: |
+            jobs/
+            experiments/
+          if-no-files-found: ignore
+          retention-days: 14
